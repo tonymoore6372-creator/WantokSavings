@@ -31,6 +31,7 @@ import java.util.*
 // ---------- language ----------
 var tokPisin by mutableStateOf(false)
 fun tr(en: String, tp: String) = if (tokPisin) tp else en
+var isAdmin by mutableStateOf(true)
 
 // ---------- helpers ----------
 fun money(c: String, v: Double) = "$c ${"%,.2f".format(v)}"
@@ -44,6 +45,7 @@ fun typeLabel(t: String) = when (t) {
     T.CONTRIBUTION -> tr("Contribution", "Putim moni")
     T.LOAN -> tr("Loan", "Lon")
     T.REPAYMENT -> tr("Repayment", "Pe bek")
+    T.PAYOUT -> tr("Payout", "Kisim moni")
     else -> tr("Expense", "Spen")
 }
 
@@ -61,18 +63,47 @@ fun cash(t: List<Txn>): Double =
         }
     }
 
-fun nextDue(g: Grp): Long {
-    val c = Calendar.getInstance().apply { timeInMillis = g.startDate }
-    val limit = System.currentTimeMillis() - 86_400_000L
-    while (c.timeInMillis < limit) {
-        when (g.frequency) {
-            "WEEKLY" -> c.add(Calendar.DAY_OF_YEAR, 7)
-            "FORTNIGHTLY" -> c.add(Calendar.DAY_OF_YEAR, 14)
-            else -> c.add(Calendar.MONTH, 1)
-        }
+fun startOfDay(t: Long): Long = Calendar.getInstance().apply {
+    timeInMillis = t
+    set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+}.timeInMillis
+
+/** Date on which cycle k starts (cycle 0 = start date). */
+fun dateOf(g: Grp, k: Int): Long {
+    val c = Calendar.getInstance().apply { timeInMillis = startOfDay(g.startDate) }
+    when (g.frequency) {
+        "WEEKLY" -> c.add(Calendar.DAY_OF_YEAR, 7 * k)
+        "FORTNIGHTLY" -> c.add(Calendar.DAY_OF_YEAR, 14 * k)
+        else -> c.add(Calendar.MONTH, k)
     }
     return c.timeInMillis
 }
+fun dueIndex(g: Grp): Int {
+    val limit = System.currentTimeMillis() - 86_400_000L
+    var k = 0
+    while (dateOf(g, k) < limit) k++
+    return k
+}
+fun nextDue(g: Grp): Long = dateOf(g, dueIndex(g))
+fun curCycle(g: Grp): Int {
+    val now = System.currentTimeMillis()
+    var k = 0
+    while (dateOf(g, k + 1) <= now) k++
+    return k
+}
+fun orderOf(turns: List<Turn>, members: List<Member>): List<Member> =
+    turns.sortedBy { it.position }.mapNotNull { t -> members.find { it.id == t.memberId } }
+fun fmtAmt(d: Double): String = d.toString().removeSuffix(".0")
+fun intlPhone(p: String): String {
+    val d = p.filter { it.isDigit() }
+    return when {
+        p.trim().startsWith("+") -> d
+        d.startsWith("675") -> d
+        d.startsWith("0") -> "675" + d.drop(1)
+        else -> "675$d"
+    }
+}
+fun tryStart(ctx: Context, i: Intent) { try { ctx.startActivity(i) } catch (e: Exception) { } }
 
 fun summary(g: Grp, ms: List<Member>, t: List<Txn>): String = buildString {
     appendLine("${g.name} - ${day(System.currentTimeMillis())}")
@@ -100,11 +131,14 @@ sealed interface Scr {
     object Members : Scr
     object AddMember : Scr
     data class Prof(val id: Long) : Scr
-    data class AddRec(val memberId: Long?, val type: String) : Scr
+    data class AddRec(val memberId: Long?, val type: String, val amount: Double? = null) : Scr
     object Loans : Scr
     object Ledger : Scr
     object Report : Scr
     object Settings : Scr
+    object Rotation : Scr
+    object Remind : Scr
+    object Sync : Scr
 }
 
 @Composable
@@ -113,21 +147,29 @@ fun App(vm: Vm, prefs: Prefs) {
     val members by vm.members.collectAsState()
     val txns by vm.txns.collectAsState()
     val audits by vm.audits.collectAsState()
+    val turns by vm.turns.collectAsState()
     var unlocked by remember { mutableStateOf(prefs.pinHash == null) }
+    var start by remember { mutableIntStateOf(0) }
     val stack = remember { mutableStateListOf<Scr>(Scr.Home) }
-    BackHandler(enabled = stack.size > 1) { stack.removeAt(stack.lastIndex) }
+    BackHandler(enabled = stack.size > 1 || (opt?.g == null && start != 0)) {
+        if (stack.size > 1) stack.removeAt(stack.lastIndex) else start = 0
+    }
 
     val o = opt
     when {
         o == null -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
         !unlocked -> LockScreen(prefs) { unlocked = true }
-        o.g == null -> CreateGroupScreen(prefs) { vm.createGroup(it) }
+        o.g == null -> when (start) {
+            1 -> CreateGroupScreen(prefs, { start = 0 }) { vm.createGroup(it) }
+            2 -> JoinScreen(vm, prefs) { start = 0 }
+            else -> StartScreen(prefs, { start = 1 }, { start = 2 })
+        }
         else -> {
             val g = o.g!!
             val go: (Scr) -> Unit = { stack.add(it) }
             val back: () -> Unit = { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
             when (val s = stack.last()) {
-                Scr.Home -> HomeScreen(g, members, txns, go)
+                Scr.Home -> HomeScreen(g, members, turns, txns, prefs.lastSync, go)
                 Scr.Members -> MembersScreen(g, members, txns, back, go)
                 Scr.AddMember -> AddMemberScreen(back) { vm.addMember(it) }
                 is Scr.Prof -> ProfileScreen(g, members.find { it.id == s.id }, members, txns, back, go)
@@ -136,6 +178,9 @@ fun App(vm: Vm, prefs: Prefs) {
                 Scr.Ledger -> LedgerScreen(g, members, txns, audits, back) { vm.delete(it) }
                 Scr.Report -> ReportScreen(g, members, txns, back)
                 Scr.Settings -> SettingsScreen(g, prefs, back)
+                Scr.Rotation -> RotationScreen(g, members, turns, txns, back, go) { vm.saveOrder(it) }
+                Scr.Remind -> RemindScreen(g, members, turns, txns, back)
+                Scr.Sync -> SyncScreen(vm, prefs, back)
             }
         }
     }
@@ -232,73 +277,9 @@ fun LockScreen(prefs: Prefs, onOk: () -> Unit) {
 }
 
 @Composable
-fun CreateGroupScreen(prefs: Prefs, onCreate: (Grp) -> Unit) {
-    var name by remember { mutableStateOf("") }
-    var cur by remember { mutableStateOf("PGK") }
-    var amt by remember { mutableStateOf("") }
-    var freq by remember { mutableStateOf("MONTHLY") }
-    Page(tr("Create a group", "Mekim wanpela grup"), null) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Tok Pisin")
-            Spacer(Modifier.width(8.dp))
-            Switch(checked = tokPisin, onCheckedChange = { tokPisin = it; prefs.tok = it })
-        }
-        Field(tr("Group name", "Nem bilong grup"), name) { name = it }
-        Field(tr("Currency", "Kain moni"), cur) { cur = it }
-        Field(tr("Contribution amount", "Hamas moni long olgeta taim"), amt, true) { amt = it }
-        Chips(
-            listOf(
-                "WEEKLY" to tr("Weekly", "Olgeta wik"),
-                "FORTNIGHTLY" to tr("Fortnightly", "Olgeta tupela wik"),
-                "MONTHLY" to tr("Monthly", "Olgeta mun")
-            ), freq
-        ) { freq = it }
-        Spacer(Modifier.height(16.dp))
-        Button(
-            enabled = name.isNotBlank(), modifier = Modifier.fillMaxWidth().height(56.dp),
-            onClick = {
-                onCreate(Grp(name = name.trim(), currency = cur.trim().ifBlank { "PGK" }, amount = amt.toDoubleOrNull() ?: 0.0, frequency = freq, startDate = System.currentTimeMillis()))
-            }
-        ) { Text(tr("Create group", "Mekim grup"), fontSize = 18.sp) }
-    }
-}
-
-@Composable
-fun HomeScreen(g: Grp, members: List<Member>, txns: List<Txn>, go: (Scr) -> Unit) {
-    Page(g.name, null) {
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary)) {
-            Column(Modifier.padding(20.dp).fillMaxWidth()) {
-                Text(tr("Group balance", "Mani i stap"), color = Color.White)
-                Text(money(g.currency, cash(txns)), color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                Text(tr("Next contribution: ", "Nekis taim bilong putim moni: ") + day(nextDue(g)), color = MaterialTheme.colorScheme.tertiary)
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        Button(onClick = { go(Scr.AddRec(null, T.CONTRIBUTION)) }, modifier = Modifier.fillMaxWidth().height(60.dp)) {
-            Text(tr("Add record", "Putim rekod"), fontSize = 18.sp)
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { go(Scr.Members) }, Modifier.weight(1f)) { Text(tr("Members", "Ol memba")) }
-            OutlinedButton(onClick = { go(Scr.Loans) }, Modifier.weight(1f)) { Text(tr("Loans", "Ol lon")) }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { go(Scr.Ledger) }, Modifier.weight(1f)) { Text(tr("Ledger", "Buk bilong moni")) }
-            OutlinedButton(onClick = { go(Scr.Report) }, Modifier.weight(1f)) { Text(tr("Report", "Ripot")) }
-        }
-        OutlinedButton(onClick = { go(Scr.Settings) }, Modifier.fillMaxWidth()) { Text(tr("Settings", "Seting")) }
-        Spacer(Modifier.height(12.dp))
-        Text(tr("Recent", "Nupela"), fontWeight = FontWeight.Bold)
-        if (txns.isEmpty()) Text(tr("Nothing recorded yet.", "I no gat rekod yet."))
-        txns.take(5).forEach { TxnRow(it, members, g.currency) }
-    }
-}
-
-@Composable
 fun MembersScreen(g: Grp, members: List<Member>, txns: List<Txn>, back: () -> Unit, go: (Scr) -> Unit) {
     Page(tr("Members", "Ol memba"), back, scroll = false) {
-        Button(onClick = { go(Scr.AddMember) }, modifier = Modifier.fillMaxWidth()) { Text(tr("Add member", "Putim memba")) }
+        if (isAdmin) Button(onClick = { go(Scr.AddMember) }, modifier = Modifier.fillMaxWidth()) { Text(tr("Add member", "Putim memba")) }
         LazyColumn {
             items(members) { m ->
                 Card(Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { go(Scr.Prof(m.id)) }) {
@@ -338,7 +319,7 @@ fun ProfileScreen(g: Grp, m: Member?, members: List<Member>, txns: List<Txn>, ba
         Text("${tr("Saved", "Seivim")}: ${money(g.currency, saved(m.id, txns))}", fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Text("${tr("Owes", "I gat det")}: ${money(g.currency, owed(m.id, txns))}", fontSize = 18.sp)
         Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (isAdmin) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Button(onClick = { go(Scr.AddRec(m.id, T.CONTRIBUTION)) }, Modifier.weight(1f)) { Text(tr("Pay in", "Putim"), maxLines = 1) }
             OutlinedButton(onClick = { go(Scr.AddRec(m.id, T.LOAN)) }, Modifier.weight(1f)) { Text(tr("Loan", "Lon"), maxLines = 1) }
             OutlinedButton(onClick = { go(Scr.AddRec(m.id, T.REPAYMENT)) }, Modifier.weight(1f)) { Text(tr("Repay", "Pe bek"), maxLines = 1) }
@@ -352,7 +333,7 @@ fun ProfileScreen(g: Grp, m: Member?, members: List<Member>, txns: List<Txn>, ba
 fun AddRecScreen(g: Grp, members: List<Member>, s: Scr.AddRec, back: () -> Unit, onSave: (Txn) -> Unit) {
     var type by remember { mutableStateOf(s.type) }
     var mid by remember { mutableStateOf(s.memberId) }
-    var amount by remember { mutableStateOf(if (s.type == T.CONTRIBUTION && g.amount > 0) g.amount.toString().removeSuffix(".0") else "") }
+    var amount by remember { mutableStateOf(s.amount?.let { fmtAmt(it) } ?: if (s.type == T.CONTRIBUTION && g.amount > 0) fmtAmt(g.amount) else "") }
     var date by remember { mutableStateOf(today()) }
     var note by remember { mutableStateOf("") }
     var rate by remember { mutableStateOf("") }
@@ -360,7 +341,7 @@ fun AddRecScreen(g: Grp, members: List<Member>, s: Scr.AddRec, back: () -> Unit,
     val amt = amount.toDoubleOrNull() ?: 0.0
     val ok = amt > 0 && (type == T.EXPENSE || mid != null)
     Page(tr("Add record", "Putim rekod"), back) {
-        Chips(listOf(T.CONTRIBUTION, T.LOAN, T.REPAYMENT, T.EXPENSE).map { it to typeLabel(it) }, type) { type = it }
+        Chips(listOf(T.CONTRIBUTION, T.LOAN, T.REPAYMENT, T.PAYOUT, T.EXPENSE).map { it to typeLabel(it) }, type) { type = it }
         if (type != T.EXPENSE) {
             if (members.isEmpty()) Text(tr("Add a member first.", "Putim wanpela memba pastaim."), color = MaterialTheme.colorScheme.error)
             else MemberPick(members, mid) { mid = it }
@@ -423,7 +404,7 @@ fun LedgerScreen(g: Grp, members: List<Member>, txns: List<Txn>, audits: List<Au
         LazyColumn {
             if (tab == 0) items(txns) { t ->
                 TxnRow(t, members, g.currency)
-                TextButton(onClick = { del = t }) { Text(tr("Delete", "Rausim"), color = MaterialTheme.colorScheme.error) }
+                if (isAdmin) TextButton(onClick = { del = t }) { Text(tr("Delete", "Rausim"), color = MaterialTheme.colorScheme.error) }
             } else items(audits) { a ->
                 Text("${day(a.at)}  ${a.action}  ${a.detail}", Modifier.padding(vertical = 4.dp), fontSize = 13.sp)
             }
@@ -453,29 +434,3 @@ fun ReportScreen(g: Grp, members: List<Member>, txns: List<Txn>, back: () -> Uni
     }
 }
 
-@Composable
-fun SettingsScreen(g: Grp, prefs: Prefs, back: () -> Unit) {
-    var pin by remember { mutableStateOf("") }
-    var pinSet by remember { mutableStateOf(prefs.pinHash != null) }
-    Page(tr("Settings", "Seting"), back) {
-        Text(g.name, fontWeight = FontWeight.Bold)
-        Text("${g.currency} ${g.amount.toString().removeSuffix(".0")} - ${g.frequency.lowercase()}")
-        Spacer(Modifier.height(16.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Tok Pisin")
-            Spacer(Modifier.width(8.dp))
-            Switch(checked = tokPisin, onCheckedChange = { tokPisin = it; prefs.tok = it })
-        }
-        Spacer(Modifier.height(16.dp))
-        Text("PIN: " + if (pinSet) tr("on", "i op") else tr("off", "i pas"))
-        OutlinedTextField(
-            value = pin, onValueChange = { pin = it.filter(Char::isDigit).take(6) }, label = { Text(tr("New PIN (4-6 digits)", "Nupela PIN (4-6 namba)")) },
-            singleLine = true, visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth()
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(enabled = pin.length >= 4, onClick = { prefs.pinHash = prefs.hash(pin); pinSet = true; pin = "" }) { Text(tr("Set PIN", "Putim PIN")) }
-            if (pinSet) OutlinedButton(onClick = { prefs.pinHash = null; pinSet = false }) { Text(tr("Remove PIN", "Rausim PIN")) }
-        }
-    }
-}

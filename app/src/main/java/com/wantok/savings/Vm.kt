@@ -12,11 +12,13 @@ import java.security.MessageDigest
 data class Opt(val g: Grp?)
 
 class Vm(app: Application) : AndroidViewModel(app) {
-    private val dao = Db.get(app).dao()
+    val dao = Db.get(app).dao()
+    val sync = SyncEngine(dao)
     val group: StateFlow<Opt?> = dao.group().map<Grp?, Opt?> { Opt(it) }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val members: StateFlow<List<Member>> = dao.members().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val txns: StateFlow<List<Txn>> = dao.txns().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val audits: StateFlow<List<Audit>> = dao.audits().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val turns: StateFlow<List<Turn>> = dao.turns().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     fun createGroup(g: Grp) { viewModelScope.launch { dao.saveGroup(g) } }
     fun addMember(m: Member) { viewModelScope.launch { dao.addMember(m) } }
@@ -32,6 +34,12 @@ class Vm(app: Application) : AndroidViewModel(app) {
             dao.addAudit(Audit(txnId = t.id, action = "DELETE", detail = "${t.type} ${t.amount}"))
         }
     }
+    fun saveOrder(ids: List<Long>) {
+        viewModelScope.launch {
+            dao.clearTurns()
+            dao.addTurns(ids.mapIndexed { i, id -> Turn(id, i) })
+        }
+    }
 }
 
 class Prefs(ctx: Context) {
@@ -42,7 +50,27 @@ class Prefs(ctx: Context) {
     var pinHash: String?
         get() = sp.getString("pin", null)
         set(v) { sp.edit().putString("pin", v).apply() }
+    var role: String
+        get() = sp.getString("role", "ADMIN") ?: "ADMIN"
+        set(v) { sp.edit().putString("role", v).apply() }
+    var adminCode: String?
+        get() = sp.getString("adminCode", null)
+        set(v) { sp.edit().putString("adminCode", v).apply() }
+    var remindOn: Boolean
+        get() = sp.getBoolean("remindOn", true)
+        set(v) { sp.edit().putBoolean("remindOn", v).apply() }
+    var remindDays: Int
+        get() = sp.getInt("remindDays", 1)
+        set(v) { sp.edit().putInt("remindDays", v).apply() }
+    var lastNotified: String
+        get() = sp.getString("lastNotified", "") ?: ""
+        set(v) { sp.edit().putString("lastNotified", v).apply() }
+    var lastSync: Long
+        get() = sp.getLong("lastSync", 0L)
+        set(v) { sp.edit().putLong("lastSync", v).apply() }
 
     fun hash(p: String): String =
         MessageDigest.getInstance("SHA-256").digest(("wantok$p").toByteArray()).joinToString("") { "%02x".format(it) }
+    fun hashAdmin(c: String): String = hash("admin:$c")
+    fun adminHash(): String? = adminCode?.let { hashAdmin(it) }
 }

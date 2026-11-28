@@ -18,6 +18,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val prefs = Prefs(this)
         tokPisin = prefs.tok
+        isAdmin = prefs.role != "MEMBER"
+        scheduleReminders(this)
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
